@@ -1,0 +1,16 @@
+Senaryo                                    Geçti  Ort.sapma  Max sapma  Çizgi payı  Durumlar
+Düz yol, yamuk başlangıç                   20/20     0.01 m     0.07 m      0.40 m  KAYIP,TAKIP
+S viraj (15 m ve 10 m)                     20/20     0.07 m     0.32 m      0.67 m  KAYIP,TAKIP
+Dar şerit (3 m)                            20/20     0.05 m     0.21 m      0.58 m  KAYIP,TAKIP
+Virajda sol çizgi yok                      20/20     0.05 m     0.22 m      0.81 m  KAYIP,TAKIP
+Sağ çizgi yok, komşu çizgi görünüyor       20/20     0.05 m     0.23 m      0.80 m  KAYIP,TAKIP
+İki çizgi 11 m yok, levha yok              20/20     0.01 m     0.07 m      1.07 m  ARAMA,KAYIP,TAKIP
+Kamera 1 sn bozuk (virajda)                20/20     0.04 m     0.21 m      0.83 m  KAYIP,TAKIP
+Kavşak: sağa dön                           20/20     0.05 m     0.69 m      0.69 m  KAVSAK,KAYIP,TAKIP
+Kavşak: sola dön                           20/20     0.06 m     0.66 m      0.68 m  KAVSAK,KAYIP,TAKIP
+Kavşak: düz geç (15 m)                     20/20     0.01 m     0.16 m      1.07 m  KAVSAK,KAYIP,TAKIP
+Çizgi bitti, levha yok                     20/20     0.02 m     0.19 m      1.06 m  ARAMA,HATA,KAYIP,TAKIP
+Aramada önü dolu, sonra açılıyor           20/20     0.02 m     0.24 m      0.99 m  ARAMA,KAYIP,TAKIP
+
+HEPSİ GEÇTİ
+cikis 0
