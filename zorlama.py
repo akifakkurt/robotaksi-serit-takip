@@ -3,7 +3,7 @@ from copy import deepcopy
 from multiprocessing import Pool
 import numpy as np
 from serit_takip import Ayar
-from simulasyon import SENARYOLAR, Senaryo, calistir, olcut
+from simulasyon import SENARYOLAR, Senaryo, calistir, iki_yonlu, olcut
 
 S = {s.ad: s for s in SENARYOLAR}
 
@@ -37,6 +37,9 @@ DENEMELER = [
     ("Kavşak, gürültü 10 cm", kavsak(6, g=0.10), {}),
     ("Çizgisiz 14 m, levha yok", degis(S["İki çizgi 11 m yok, levha yok"], sol_yok=[(30, 44)], sag_yok=[(30, 44)]), {}),
     ("Kamera 4 sn bozuk (virajda)", degis(S["Kamera 1 sn bozuk (virajda)"], bozuk=[(8, 12)]), {}),
+] + [
+    (f"İki yönlü {'cepli ' if cep else ''}{tip} {r} m{'' if tv else ', çizgi tipi yok'}", iki_yonlu("", r, tip, cep, tv), {})
+    for tv in (True, False) for r in (4, 6, 8, 10) for tip, cep in (("sol", False), ("sol", True), ("sag", True))
 ]
 
 
@@ -53,5 +56,5 @@ if __name__ == "__main__":
     for i, (ad, s, _) in enumerate(DENEMELER):
         m = [x for j, x in r if j == i]
         say = sum(x["sonuc"] == s.beklenen and x["tasma"] <= 0 for x in m)
-        print(f"{ad:<36}{say:>3}/{N}  max sapma {max(x['en_buyuk'] for x in m):6.2f} m  çizgi payı {-max(x['tasma'] for x in m):6.2f} m  "
+        print(f"{ad:<42}{say:>3}/{N}  max sapma {max(x['en_buyuk'] for x in m):6.2f} m  çizgi payı {-max(x['tasma'] for x in m):6.2f} m  "
               f"{sorted(set(x['sonuc'] for x in m))}")

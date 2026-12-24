@@ -31,6 +31,14 @@ class Ayar:
     levha_yakin: float = 5.0          # m
     levha_kare: int = 3               # levha kaç kare üst üste görülmeli
     kavsak_yaricap: float = 6.0       # [ŞARTNAME] dönüş yarıçapı
+    onay_kare: int = 3                # [TEST] kavşak çıkışında şerit kaç kare üst üste görülmeli
+    supheli_kare: int = 20            # [TEST] beklenen kesik çizgi yoksa istenen kare sayısı
+    gecis_kare: int = 5               # [TEST] yanlış şeritten doğru şeride geçmek için kare sayısı
+    hizlanma: float = 0.5             # [TEST] m/s2, dönüşten sonra kademeli hızlanma
+    on_uzunluk: float = 2.85          # [ARAC] arka akstan ön tampona, m
+    arac_eni: float = 1.2             # [ARAC] m
+    engel_payi: float = 0.15          # [TEST] m, aracın çevresinde bırakılan boşluk
+    fren_ivmesi: float = 2.0          # [TEST] m/s2, durma mesafesi hesabı
 
 
 @dataclass
@@ -42,6 +50,8 @@ class Olcum:
     cizgiler: list = field(default_factory=list)   # her biri Nx2 nokta (x, y)
     levha: tuple | None = None        # ("sag" | "sol" | "duz", kaç metre ileride)
     on_bos: bool = True               # LiDAR
+    cizgi_tipleri: list | None = None      # cizgiler ile aynı sırada: "duz" | "kesik" | None
+    engeller: np.ndarray | None = None     # LiDAR noktaları, Nx2 (x, y), araç eksenlerinde
 
 
 @dataclass
@@ -51,6 +61,7 @@ class Komut:
     durum: str
     sinyal: str | None = None
     hedef: tuple | None = None
+    engel: bool = False               # yolun üstünde engel var, bu yüzden hız 0
 
 
 def yanal_uzaklik(noktalar, yol):
@@ -79,6 +90,11 @@ class SeritTakip:
         self.donulen = 0.0
         self.kavsak_tip = None
         self.kavsak_yolu = 0.0
+        self.iki_yonlu = False        # solu kesik, sağı düz çizgili yolda mıyız
+        self.hiz_siniri = None        # dönüşten sonra kademeli hızlanma sınırı
+        self._oturma = [0.0, 0.0]     # dönüşten sonra gidilen, düzgün gidilen mesafe
+        self._onay = self._gecis = 0
+        self._cift_goruldu = False
 
     # --- ana döngü -------------------------------------------------------
     def adim(self, o: Olcum) -> Komut:
@@ -92,10 +108,11 @@ class SeritTakip:
         if orta is not None:
             if self.durum == KAVSAK:
                 self.levha = None
+                self._yavas_basla()
             self.yol, self.durum = orta, TAKIP
             self.kayip = self.arama = 0.0
             self.durdu = False
-            return self._komut(o, self._viraj_hizi())
+            return self._komut(o, self._kademeli(o, self._viraj_hizi()))
 
         self.kayip += o.hiz * o.dt
         if self.durum == KAVSAK:
@@ -106,7 +123,7 @@ class SeritTakip:
         if self.yol is None:          # hiç şerit görülmedi: kör gitme
             return self._komut(o, 0.0)
         if self.kayip < self.a.kayip_yavasla:
-            return self._komut(o, self._viraj_hizi())
+            return self._komut(o, min(self._viraj_hizi(), self.hiz_siniri or np.inf))
         if self.kayip < self.a.kayip_karar:
             return self._komut(o, self.a.yavas_hiz)
         if self._kavsaga_girilebilir(o):
@@ -147,7 +164,10 @@ class SeritTakip:
         if self.durum == KAVSAK and abs(self.donulen) < 0.6 * abs(self._donus_acisi()):
             return None               # dönüş bitmeden görülen çizgiler başka yola ait
         adaylar = []
-        for c in o.cizgiler:
+        tipler = o.cizgi_tipleri
+        if tipler is None or len(tipler) != len(o.cizgiler):
+            tipler = [None] * len(o.cizgiler)
+        for c, tip in zip(o.cizgiler, tipler):
             c = np.asarray(c, float)
             k, hata = None, self.a.egri_hatasi
             for menzil in (np.inf, 9.0, 7.0):      # viraj giriş/çıkışında tek eğri uymazsa yakına bak
@@ -164,10 +184,22 @@ class SeritTakip:
                 continue
             if abs(np.polyval(np.polyder(k), x[0])) > 1.2:
                 continue
-            adaylar.append((k, x, np.column_stack([x, np.polyval(k, x)])))
-        sol, sag = self._eslestir(adaylar)
+            adaylar.append((k, x, np.column_stack([x, np.polyval(k, x)]), tip))
+        cikis = self.durum in (KAVSAK, ARAMA)
+        gecis = None if cikis else self._dogru_serit(adaylar)
+        sol, sag = gecis or self._eslestir(adaylar)
         if sol is None and sag is None:
+            self._onay = 0
             return None
+        if cikis:                                  # tek kareye güvenme
+            self._onay += 1
+            supheli = self.iki_yonlu and not self._ideal(sol, sag)
+            if self._onay < (self.a.supheli_kare if supheli else self.a.onay_kare):
+                return None
+        self._onay = 0
+        self._cift_goruldu = sol is not None and sag is not None
+        if self._cift_goruldu and sol[3] and sag[3]:
+            self.iki_yonlu = self._ideal(sol, sag)
 
         if sol is not None and sag is not None:
             g = float(np.mean(yanal_uzaklik(sol[2], self._uzat(sag[2]))))
@@ -191,7 +223,7 @@ class SeritTakip:
         k = np.polyfit(p[:, 0], p[:, 1], 2 if np.ptp(p[:, 0]) > 4 else 1)
         x = np.linspace(0.0, p[:, 0].max(), 40)
         y = np.polyval(k, x)
-        if self.yol is not None and self.durum in (TAKIP, KAYIP) and np.all(np.diff(self.yol[:, 0]) > 0):
+        if self.yol is not None and not (cikis or gecis) and np.all(np.diff(self.yol[:, 0]) > 0):
             icinde = (x >= self.yol[0, 0]) & (x <= self.yol[-1, 0])
             eski = np.interp(x, self.yol[:, 0], self.yol[:, 1])
             fark = np.where(icinde, eski - y, 0.0)
@@ -216,6 +248,8 @@ class SeritTakip:
                 if np.std(u) > 0.8:
                     continue
                 for i in (1, -1):
+                    if self.iki_yonlu and self.durum in (KAVSAK, ARAMA) and q[3] == ("duz" if i == 1 else "kesik"):
+                        continue                   # iki yönlü yolda sol çizgi kesik, sağ çizgi düzdür
                     h = abs(np.mean(u) - i * self.genislik / 2)
                     if h < tol and h < en_iyi[i][1]:
                         en_iyi[i] = (q, h)
@@ -226,20 +260,43 @@ class SeritTakip:
                     en_iyi[i] = (q, abs(y))
         return en_iyi[1][0], en_iyi[-1][0]
 
+    @staticmethod
+    def _ideal(sol, sag):
+        """Sağdan akan iki yönlü yolda kendi şeridimiz: solu kesik, sağı düz."""
+        return sol is not None and sag is not None and sol[3] == "kesik" and sag[3] == "duz"
+
+    def _dogru_serit(self, adaylar):
+        """Takip edilen şerit yanlışsa ve doğrusu birkaç karedir görünüyorsa doğrusunu döndür."""
+        cift = self._cift_bul(adaylar) if self.yol is not None else None
+        if not cift or not self._ideal(*cift):
+            self._gecis = 0
+            return None
+        yol = self._uzat(self.yol)
+        fark = sum(np.mean(yanal_uzaklik(q[2], yol)) for q in cift) / 2
+        self._gecis = self._gecis + 1 if abs(fark) > self.genislik / 2 else 0
+        if self._gecis < self.a.gecis_kare:
+            return None
+        self._gecis = 0
+        self._yavas_basla()
+        return cift
+
     def _cift_bul(self, adaylar):
-        """Şerit genişliğinde, paralel iki çizgi; birden çoksa beklenen yola en yakını."""
-        iyi, en_az = None, 1.5 * self.a.cizgi_toleransi + self.genislik / 2
+        """Şerit genişliğinde, paralel iki çizgi. Önce solu kesik sağı düz olan, sonra beklenen yola en yakını."""
+        iyi, en_iyi = None, (2, 0.0)
+        sinir = 1.5 * self.a.cizgi_toleransi + self.genislik / 2
         yol = self._uzat(self.yol)
         for a in adaylar:
             for b in adaylar:
-                if a is b:
+                if a is b or b[3] == "kesik":      # sağı kesik olan karşı ya da sol şerittir
                     continue
                 g = yanal_uzaklik(a[2], self._uzat(b[2]))
                 if abs(np.mean(g) - self.genislik) > 0.15 * self.genislik or np.std(g) > 0.4:
                     continue
                 h = abs(np.mean(yanal_uzaklik(a[2], yol)) + np.mean(yanal_uzaklik(b[2], yol))) / 2
-                if h < en_az:
-                    iyi, en_az = (a, b), h
+                ideal = self._ideal(a, b)
+                puan = (0 if ideal else 1, h)
+                if h < (1.5 * self.genislik if ideal else sinir) and puan < en_iyi:
+                    iyi, en_iyi = (a, b), puan
         return iyi
 
     @staticmethod
@@ -301,7 +358,44 @@ class SeritTakip:
 
     # --- kontrol ---------------------------------------------------------
     def _viraj_hizi(self):
-        return float(min(self.a.max_hiz, np.sqrt(self.a.yanal_ivme / max(self.egrilik, 1e-3))))
+        e = max(self.egrilik, abs(np.tan(self.direksiyon)) / self.a.dingil, 1e-3)   # yol ya da direksiyon
+        return float(min(self.a.max_hiz, np.sqrt(self.a.yanal_ivme / e)))
+
+    def _yavas_basla(self):
+        self.hiz_siniri, self._oturma = self.a.yavas_hiz, [0.0, 0.0]
+
+    def _kademeli(self, o, hiz):
+        """Dönüşten sonra şeride oturana kadar yavaş git, sonra yavaş yavaş hızlan."""
+        if self.hiz_siniri is None:
+            return hiz
+        ds = o.hiz * o.dt
+        self._oturma[0] += ds
+        if self._cift_goruldu and abs(self.direksiyon) < np.radians(8):
+            self._oturma[1] += ds
+        if self._oturma[1] > 3.0 or self._oturma[0] > 15.0:
+            self.hiz_siniri += self.a.hizlanma * o.dt
+        sinir = self.hiz_siniri
+        if sinir >= self.a.max_hiz:
+            self.hiz_siniri = None
+        return min(hiz, sinir)
+
+    def _engel_var(self, o):
+        """Bu direksiyonla durma mesafesi içinde araç bir LiDAR noktasına değer mi?"""
+        if o.engeller is None or len(o.engeller) == 0:
+            return False
+        p, a = np.asarray(o.engeller, float), self.a
+        yari = a.arac_eni / 2
+        govde = (p[:, 0] > a.on_uzunluk - 3.5) & (p[:, 0] < a.on_uzunluk) & (np.abs(p[:, 1]) < yari)
+        p = p[~govde]                              # LiDAR'ın gördüğü kendi gövdemiz
+        e = np.tan(self.direksiyon) / a.dingil
+        for s in np.arange(0.0, o.hiz ** 2 / (2 * a.fren_ivmesi) + 0.6, 0.25):
+            t = e * s
+            x0, y0 = (s, 0.0) if abs(e) < 1e-6 else (np.sin(t) / e, (1 - np.cos(t)) / e)
+            x = np.cos(t) * (p[:, 0] - x0) + np.sin(t) * (p[:, 1] - y0)
+            y = -np.sin(t) * (p[:, 0] - x0) + np.cos(t) * (p[:, 1] - y0)
+            if ((x > 0) & (x < a.on_uzunluk + a.engel_payi) & (np.abs(y) < yari + a.engel_payi)).any():
+                return True
+        return False
 
     def _komut(self, o, hiz):
         hedef = None
@@ -318,4 +412,6 @@ class SeritTakip:
             sinir = self.a.direksiyon_hizi * o.dt
             self.direksiyon += float(np.clip(istenen - self.direksiyon, -sinir, sinir))
         sinyal = self.kavsak_tip if self.durum == KAVSAK and self.kavsak_tip != "duz" else None
-        return Komut(self.direksiyon, hiz, self.durum, sinyal, None if hedef is None else tuple(hedef))
+        engel = self._engel_var(o)
+        return Komut(self.direksiyon, 0.0 if engel else hiz, self.durum, sinyal,
+                     None if hedef is None else tuple(hedef), engel)

@@ -2,7 +2,7 @@
 
 Kamera görüntüsü üretmez. YOLO + derinlik adımının çıktısını (çizgi noktaları) taklit eder.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, replace
 import numpy as np
 from serit_takip import Ayar, Olcum, SeritTakip, HATA
 
@@ -27,6 +27,11 @@ class Senaryo:
     baslangic: tuple = (0.0, 0.0)                 # yanal sapma m, açı rad
     gurultu: float = 0.03
     sure: float = 90.0
+    sol_kesik: bool = False                       # sol çizgi kesik (iki yönlü yol)
+    ek_cizgiler: list = field(default_factory=list)   # [(yanal m, s0, s1, "duz" | "kesik")]
+    bariyerler: list = field(default_factory=list)    # [(yanal m, s0, s1)] LiDAR'ın gördüğü duvarlar
+    tip_ver: bool = True                          # algılama düz/kesik bilgisini veriyor mu
+    olc_s: float = 0.0                            # çizgiye değme bu noktadan sonra ölçülür
     arama_olabilir: bool = False                  # araç durup arama yapabilir mi
 
 
@@ -57,7 +62,22 @@ def calistir(sen, tohum=0, ayar=None, dt=0.05):
     yol, a = Yol(sen), SeritTakip(ayar)
     W = sen.genislik
     cizgiler = [yol.cizgi(W / 2, sen.sol_yok), yol.cizgi(-W / 2, sen.sag_yok)]
+    if sen.sol_kesik:
+        cizgiler[0] = (cizgiler[0][0], cizgiler[0][1] & (yol.s % 3.0 < 1.5))
+    tipler = ["kesik" if sen.sol_kesik else "duz", "duz"]
+    for yanal, s0, s1, tip in sen.ek_cizgiler:
+        p, var = yol.cizgi(yanal, [])
+        var = var & (yol.s >= s0) & (yol.s < s1) & ((yol.s % 3.0 < 1.5) if tip == "kesik" else True)
+        cizgiler.append((p, var))
+        tipler.append(tip)
+    duvar = [yol.cizgi(y, [])[0][(yol.s >= a) & (yol.s < b)] for y, a, b in sen.bariyerler]
+    for (y1, a1, b1), (y2, a2, b2) in zip(sen.bariyerler, sen.bariyerler[1:]):
+        if b1 == a2:                              # uç uca duvarların arasını kapat (cebin yanları)
+            i = min(int(b1 / DS), len(yol.p) - 1)
+            duvar.append(yol.p[i] + np.linspace(y1, y2, 30)[:, None] * yol.n[i])
+    duvar = np.vstack(duvar) if duvar else np.empty((0, 2))
     if sen.komsu_cizgi:
+        tipler.append("duz")
         cizgiler.append(yol.cizgi(-1.5 * W, []))
     xy = yol.p[20] + sen.baslangic[0] * yol.n[20]
     aci, v, delta, idx, w = yol.aci[20] + sen.baslangic[1], 0.0, 0.0, 20, 0.0
@@ -68,8 +88,8 @@ def calistir(sen, tohum=0, ayar=None, dt=0.05):
         R = np.array([[np.cos(aci), -np.sin(aci)], [np.sin(aci), np.cos(aci)]])
         saglikli = not any(p <= t < q for p, q in sen.bozuk)
         # --- algılayıcı
-        gorulen = []
-        for nokta, var in cizgiler:
+        gorulen, gorulen_tip = [], []
+        for (nokta, var), tip in zip(cizgiler, tipler):
             i0, i1 = max(0, idx - 20), min(len(nokta), idx + 200)
             loc = (nokta[i0:i1:2] - xy) @ R
             g = var[i0:i1:2] & (loc[:, 0] > GORUS_MIN) & (loc[:, 0] < GORUS_MAX)
@@ -77,14 +97,20 @@ def calistir(sen, tohum=0, ayar=None, dt=0.05):
             if g.sum() >= 3 and rng.random() > 0.05:          # %5 karede çizgi kaçar
                 q = loc[g] + rng.normal(0, sen.gurultu, (g.sum(), 2)) + [0, rng.normal(0, sen.gurultu)]
                 gorulen.append(q)
+                gorulen_tip.append(tip)
+        dl = (duvar - xy) @ R
         levha = None
         for s, tip in sen.levhalar:
             d = s - yol.s[idx]
             if 2 < d < 15 and rng.random() > 0.1:
                 levha = (tip, d + rng.normal(0, 0.3))
         on_bos = not (sen.engel and sen.engel[0] <= t < sen.engel[1])
-        o = Olcum(dt, v * (1 + rng.normal(0.01, 0.01)), w + rng.normal(0.002, 0.005),
-                  saglikli, gorulen if saglikli else [], levha if saglikli else None, on_bos)
+        o = dict(dt=dt, hiz=v * (1 + rng.normal(0.01, 0.01)), donme_hizi=w + rng.normal(0.002, 0.005),
+                 goruntu_saglikli=saglikli, cizgiler=gorulen if saglikli else [],
+                 levha=levha if saglikli else None, on_bos=on_bos,
+                 cizgi_tipleri=gorulen_tip if saglikli and sen.tip_ver else None,
+                 engeller=dl[(np.abs(dl) < 15).all(1)] if len(dl) else None)
+        o = Olcum(**{f.name: o[f.name] for f in fields(Olcum) if f.name in o})
         k = a.adim(o)
         # --- kayıt
         merkez = xy + R @ [UZUN / 2 - ARKA, 0]
@@ -98,6 +124,9 @@ def calistir(sen, tohum=0, ayar=None, dt=0.05):
             kayit[ad].append(deger)
         if yol.s[idx] > yol.s[-1] - 14:
             sonuc = "bitir"
+            break
+        if ((dl[:, 0] > -ARKA) & (dl[:, 0] < UZUN - ARKA) & (np.abs(dl[:, 1]) < EN / 2)).any():
+            sonuc = "carpti"
             break
         if k.durum == HATA and v < 0.02:
             sonuc = "dur"
@@ -117,11 +146,30 @@ def olcut(k):
     ilk = k["s"] > 12 if k["sen"].baslangic != (0.0, 0.0) else k["s"] >= 0   # yana kaymış başlangıcı sayma
     return dict(sonuc=k["sonuc"], en_buyuk=float(np.max(np.abs(k["sapma"][ilk]))) if ilk.any() else 0.0,
                 ortalama=float(np.mean(np.abs(k["sapma"][ilk]))) if ilk.any() else 0.0,
-                tasma=float(np.nanmax(k["tasma"])), sure=float(k["t"][-1]), durumlar=sorted(set(k["durum"])))
+                tasma=float(np.nanmax(np.where(k["s"] >= k["sen"].olc_s, k["tasma"], -9.0))), sure=float(k["t"][-1]), durumlar=sorted(set(k["durum"])))
 
 
 YAY = 6 * np.pi / 2
 R6 = 1 / 6
+
+
+def iki_yonlu(ad, yaricap, tip="sol", cep=False, tip_ver=True, W=3.5):
+    """Gazebo'daki pist gibi: karşı şerit, bariyerler ve istenirse dönüş çıkışında sağda cep."""
+    L = yaricap * np.pi / 2
+    c, son = 40 + L, 40 + L + 60
+    ek = [(1.5 * W, 0, 40, "duz"), (1.5 * W, c, son, "duz")]
+    sag = -W / 2 - 1.2
+    if cep:
+        ek.append((-1.5 * W, c, c + 14, "duz"))
+        duvar = [(sag, 0, 40), (-1.5 * W - 0.8, c, c + 14), (sag, c + 14, son)]
+    else:
+        duvar = [(sag, 0, 40), (sag, c, son)]
+    duvar += [(1.5 * W + 0.8, 0, 38), (1.5 * W + 0.8, c + 2, son)]
+    return Senaryo(ad, [(40, 0), (L, (1 if tip == "sol" else -1) / yaricap), (60, 0)], sol_kesik=True,
+                   sol_yok=[(40, c)], sag_yok=[(40, c)], levhalar=[(40, tip)], ek_cizgiler=ek, bariyerler=duvar,
+                   tip_ver=tip_ver, olc_s=c + 25)
+
+
 SENARYOLAR = [
     Senaryo("Düz yol, yamuk başlangıç", [(80, 0)], baslangic=(0.5, np.radians(5))),
     Senaryo("S viraj (15 m ve 10 m)", [(20, 0), (20, 1 / 15), (8, 0), (15, -1 / 10), (35, 0)]),
@@ -135,4 +183,10 @@ SENARYOLAR = [
     Senaryo("Kavşak: düz geç (15 m)", [(100, 0)], sol_yok=[(40, 55)], sag_yok=[(40, 55)], levhalar=[(40, "duz")]),
     Senaryo("Çizgi bitti, levha yok", [(100, 0)], "dur", sol_yok=[(40, 100)], sag_yok=[(40, 100)], arama_olabilir=True),
     Senaryo("Aramada önü dolu, sonra açılıyor", [(80, 0)], sol_yok=[(30, 42)], sag_yok=[(30, 42)], engel=(0, 30), arama_olabilir=True),
+    iki_yonlu("İki yönlü: sola dön", 6),
+    iki_yonlu("İki yönlü: sola dön, geniş dönüş (8 m)", 8),
+    iki_yonlu("İki yönlü: sola dön, çıkışta cep", 6, cep=True),
+    iki_yonlu("İki yönlü: sola dön, dar (4.5 m), cep", 4.5, cep=True),
+    iki_yonlu("İki yönlü: sağa dön, çıkışta cep", 6, "sag", cep=True),
+    replace(iki_yonlu("İki yönlü: karşı şeritte başla", 6), baslangic=(3.5, 0.0)),
 ]
